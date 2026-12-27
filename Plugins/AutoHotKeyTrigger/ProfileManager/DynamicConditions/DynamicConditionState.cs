@@ -265,5 +265,10 @@ namespace AutoHotKeyTrigger.ProfileManager.DynamicConditions
         ///     Capture the key press event
         /// </summary>
         public bool IsKeyPressedForAction(VK vk) => Utils.IsKeyPressed(vk);
+
+        /// <summary>
+        ///     True while the key is down and for the given number of seconds afterwards.
+        /// </summary>
+        public bool WasKeyPressedRecently(VK vk, double seconds) => KeyHistory.WasPressedWithin(vk, seconds);
     }
 }

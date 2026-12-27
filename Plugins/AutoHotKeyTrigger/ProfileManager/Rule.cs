@@ -10,6 +10,7 @@ namespace AutoHotKeyTrigger.ProfileManager
     using System.Linq;
     using System.Numerics;
     using AutoHotKeyTrigger;
+    using GameHelper;
     using GameHelper.Utils;
     using ImGuiNET;
     using Newtonsoft.Json;
@@ -51,6 +52,31 @@ namespace AutoHotKeyTrigger.ProfileManager
         public VK Key;
 
         /// <summary>
+        ///     Gamepad control (pressed through PadForge) used instead of <see cref="Key" /> in controller mode.
+        /// </summary>
+        public PadBinding? PadKey;
+
+        /// <summary>Aim opposite to the movement direction while pressing (backward-jumping skills used to travel).</summary>
+        public bool AimBackwards;
+
+        /// <summary>How long the reversed aim stays after the press, in milliseconds.</summary>
+        public int AimHoldMs = 200;
+
+        /// <summary>Only run while the activation key/button is held (or was just pressed).</summary>
+        public bool OnlyWhileHeld;
+
+        /// <summary>Activation key in keyboard mode.</summary>
+        public VK ActivationKey;
+
+        /// <summary>Activation control in controller mode.</summary>
+        public PadBinding? ActivationPad;
+
+        /// <summary>Hide the activation control from the game while the rule can run.</summary>
+        public bool HideActivationFromGame = true;
+
+        private readonly object activationBindOwner = new();
+
+        /// <summary>
         ///     Initializes a new instance of the <see cref="Rule" /> class.
         /// </summary>
         /// <param name="name"></param>
@@ -70,6 +96,13 @@ namespace AutoHotKeyTrigger.ProfileManager
             this.Enabled = false;
             this.Name = $"{other.Name}1";
             this.Key = other.Key;
+            this.PadKey = other.PadKey == null ? null : new PadBinding(other.PadKey);
+            this.AimBackwards = other.AimBackwards;
+            this.AimHoldMs = other.AimHoldMs;
+            this.OnlyWhileHeld = other.OnlyWhileHeld;
+            this.ActivationKey = other.ActivationKey;
+            this.ActivationPad = other.ActivationPad == null ? null : new PadBinding(other.ActivationPad);
+            this.HideActivationFromGame = other.HideActivationFromGame;
             this.conditions = new();
             foreach (var condition in other.conditions)
             {
@@ -118,6 +151,8 @@ namespace AutoHotKeyTrigger.ProfileManager
                 this.Key = tmpKey;
             }
 
+            this.DrawPadKeyWidget();
+            this.DrawActivationAndAimWidgets();
             this.DrawCooldownWidget();
             this.DrawAddNewCondition();
             this.DrawExistingConditions();
@@ -129,14 +164,99 @@ namespace AutoHotKeyTrigger.ProfileManager
         /// <param name="logger"></param>
         public void Execute(Action<string> logger)
         {
-            if (this.Enabled && this.Evaluate())
+            if (this.Enabled && this.IsActivated() && this.Evaluate())
             {
-                if (MiscHelper.KeyUp(this.Key))
+                if (Core.GHSettings.EnableControllerMode)
+                {
+                    // keyboard keys can't drive the game's controller UI, so press the bound gamepad control instead.
+                    if (this.PadKey != null &&
+                        (this.AimBackwards ? PadForgeClient.Dash(this.PadKey, this.AimHoldMs) : PadForgeClient.Tap(this.PadKey)))
+                    {
+                        if (this.OnlyWhileHeld && this.ActivationPad != null)
+                        {
+                            PadForgeClient.ConsumeTrigger(this.ActivationPad);
+                        }
+
+                        logger($"{this.PadKey.Display} is pressed (gamepad).");
+                        this.cooldownStopwatch.Restart();
+                    }
+                }
+                else if (this.AimBackwards ? MouseBackAim.Dash(this.Key, this.AimHoldMs) : MiscHelper.KeyUp(this.Key))
                 {
                     logger($"{this.Key} is pressed.");
                     this.cooldownStopwatch.Restart();
                 }
             }
+        }
+
+        private bool IsActivated()
+        {
+            if (!this.OnlyWhileHeld)
+            {
+                return true;
+            }
+
+            // no activation bound for this mode means the rule never fires, not that it always does.
+            if (Core.GHSettings.EnableControllerMode)
+            {
+                return this.ActivationPad != null && PadForgeClient.IsTriggerActive(this.ActivationPad);
+            }
+
+            return this.ActivationKey != default && MouseBackAim.IsKeyDown(this.ActivationKey);
+        }
+
+        private void DrawActivationAndAimWidgets()
+        {
+            ImGui.Checkbox("Aim backwards while pressing (dash forward)###AimBackwards", ref this.AimBackwards);
+            ImGuiHelper.ToolTip("For skills that jump away from where you aim, such as Escape Shot or Disengage. " +
+                "Gamepad: the right stick is pushed opposite to your left stick. " +
+                "Keyboard: the cursor is moved behind the character (opposite to WASD, or mirrored if you click to move) and then put back.");
+            if (this.AimBackwards)
+            {
+                // shown in seconds like the other rule timers, still saved in ms so existing settings keep working.
+                var holdSeconds = this.AimHoldMs / 1000f;
+                if (ImGui.DragFloat("Keep aim reversed (seconds)###AimHoldMs", ref holdSeconds, 0.005f, 0.06f, 0.6f))
+                {
+                    this.AimHoldMs = (int)MathF.Round(holdSeconds * 1000f);
+                }
+
+                this.AimHoldMs = Math.Clamp(this.AimHoldMs, 60, 600);
+            }
+
+            ImGui.Checkbox("Only when I press the activation button###OnlyWhileHeld", ref this.OnlyWhileHeld);
+            if (!this.OnlyWhileHeld)
+            {
+                return;
+            }
+
+            var activation = this.ActivationKey;
+            if (ImGuiHelper.NonContinuousEnumComboBox("Activation key (keyboard mode)###ActivationKey", ref activation))
+            {
+                this.ActivationKey = activation;
+            }
+
+            ImGui.Text($"Activation button (controller mode): {(this.ActivationPad == null ? "(none)" : this.ActivationPad.ToString())}");
+            ImGui.SameLine();
+            if (PadForgeClient.IsBinding(this.activationBindOwner))
+            {
+                var bound = PadForgeClient.TakeBindResult(this.activationBindOwner);
+                if (bound != null)
+                {
+                    this.ActivationPad = bound;
+                }
+                else if (ImGui.Button("Press a button on the gamepad... (click to cancel)###ActivationBindCancel"))
+                {
+                    PadForgeClient.CancelBind(this.activationBindOwner);
+                }
+            }
+            else if (ImGui.Button("Bind activation button###ActivationBind"))
+            {
+                PadForgeClient.BeginBind(this.activationBindOwner);
+            }
+
+            ImGui.Checkbox("Hide the activation button from the game###HideActivation", ref this.HideActivationFromGame);
+            ImGuiHelper.ToolTip("Controller mode only. Needed if the activation button is the skill's own button, " +
+                "otherwise the game uses the skill before the aim is reversed. The button is given back while rules are paused.");
         }
 
         /// <summary>
@@ -217,6 +337,49 @@ namespace AutoHotKeyTrigger.ProfileManager
             }
 
             return false;
+        }
+
+        private void DrawPadKeyWidget()
+        {
+            ImGui.Text($"Gamepad button (controller mode): {(this.PadKey == null ? "(none)" : this.PadKey.ToString())}");
+            ImGui.SameLine();
+            if (PadForgeClient.IsBinding(this))
+            {
+                var bound = PadForgeClient.TakeBindResult(this);
+                if (bound != null)
+                {
+                    this.PadKey = bound;
+                }
+                else if (ImGui.Button("Press a button on the gamepad... (click to cancel)###PadBindCancel"))
+                {
+                    PadForgeClient.CancelBind(this);
+                }
+            }
+            else
+            {
+                if (ImGui.Button("Bind gamepad button###PadBind"))
+                {
+                    PadForgeClient.BeginBind(this);
+                }
+
+                if (this.PadKey != null)
+                {
+                    ImGui.SameLine();
+                    if (ImGui.Button("Clear###PadClear"))
+                    {
+                        this.PadKey = null;
+                    }
+                }
+            }
+
+            ImGuiHelper.ToolTip("Used instead of the keyboard Key while GameHelper is in controller mode. " +
+                "Click Bind, then press the button/trigger/stick on the gamepad you want the rule to press. " +
+                "Needs PadForge running with Automation enabled (Extras > Automation, level Send Inputs).");
+            ImGui.TextDisabled($"PadForge: {PadForgeClient.Status}");
+            if (!string.IsNullOrEmpty(PadForgeClient.LastError))
+            {
+                ImGui.TextDisabled($"Last PadForge message: {PadForgeClient.LastError}");
+            }
         }
 
         private void DrawCooldownWidget()

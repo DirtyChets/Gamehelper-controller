@@ -72,6 +72,8 @@ namespace Radar
 
         private IntPtr walkableMapTexture = IntPtr.Zero;
         private Vector2 walkableMapDimension = Vector2.Zero;
+        private long nextMapTextureRetryTime;
+        private readonly MapDriftRecorder driftRecorder = new();
         private readonly Dictionary<string, Vector2> textHalfSizeCache = new(StringComparer.Ordinal);
         private readonly Dictionary<int, Vector2> poiIndexHalfSizeCache = new();
 
@@ -167,6 +169,7 @@ namespace Radar
                 ImGuiHelper.ToolTip(this.PluginText.T("settings.enable_coop_centering.tooltip", "Centers the map/maphack on the midpoint of P1 and P2 when playing co-op."));
             }
 
+            ImGui.Checkbox("Show Radar debug window (why is nothing drawn?)###RadarDebugWindowToggle", ref this.Settings.ShowRadarDebugWindow);
             ImGui.Checkbox(this.PluginText.Label("settings.hide_hideout_town", "Hide Radar when in Hideout/Town", "RadarHideHideoutTown"), ref this.Settings.DrawWhenNotInHideoutOrTown);
             ImGui.Checkbox(this.PluginText.Label("settings.hide_background", "Hide Radar when game is in the background", "RadarHideBackground"), ref this.Settings.DrawWhenForeground);
             ImGui.Checkbox(this.PluginText.Label("settings.hide_paused", "Hide Radar when game is paused", "RadarHidePaused"), ref this.Settings.DrawWhenNotPaused);
@@ -389,6 +392,11 @@ namespace Radar
             var largeMap = Core.States.InGameStateObject.GameUi.LargeMap;
             var miniMap = Core.States.InGameStateObject.GameUi.MiniMap;
             var areaDetails = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails;
+            if (this.Settings.ShowRadarDebugWindow)
+            {
+                this.DrawRadarDebugWindow();
+            }
+
             if (this.Settings.ModifyCullWindow)
             {
                 ImGui.SetNextWindowPos(largeMap.Center, ImGuiCond.Appearing);
@@ -420,6 +428,7 @@ namespace Radar
             }
 
             this.RefreshAreaIfIdentityChanged();
+            this.RetryMapTextureIfMissing();
 
             var currentAreaInstance = Core.States.InGameStateObject.CurrentAreaInstance;
             if (!currentAreaInstance.Player.TryGetComponent<Render>(out var playerRender))
@@ -497,13 +506,20 @@ namespace Radar
                 }
             }
 
-            if (this.IsLocalCoopActive(playerRender, playerOther != null))
+            var coopActive = this.IsLocalCoopActive(playerRender, playerOther != null);
+            if (coopActive)
             {
                 if (playerOther != null && playerOther.TryGetComponent<Render>(out var pOtherRender))
                 {
                     trackingPos = (trackingPos + new Vector2(pOtherRender.GridPosition.X, pOtherRender.GridPosition.Y)) / 2f;
                     trackingHeight = (trackingHeight + pOtherRender.TerrainHeight) / 2f;
                 }
+            }
+
+            if (this.driftRecorder.Sample(largeMap, playerRender, trackingPos, coopActive, playerOther != null) is { } driftReport)
+            {
+                this.rootScanResult = driftReport;
+                ImGui.SetClipboardText(driftReport);
             }
 
             foreach (var marker in this.sleepingMarkers)
@@ -2511,8 +2527,9 @@ namespace Radar
         internal static string? SpiritIconKey(string path)
         {
             // Match the base name before @level, excluding PossesedDaemon variants.
+            // The game can append '_' to a renamed metadata path (e.g. ...RabbitSacred_@79).
             var level = path.IndexOf('@');
-            var basePath = level < 0 ? path.AsSpan() : path.AsSpan(0, level);
+            var basePath = (level < 0 ? path.AsSpan() : path.AsSpan(0, level)).TrimEnd('_');
             foreach (var (spiritPath, key) in RadarSettings.AzmeriSpiritPathMap)
             {
                 if (basePath.SequenceEqual(spiritPath.AsSpan()))
@@ -3020,6 +3037,25 @@ namespace Radar
             this.largeMapDiagonalLength = baseDiag * map.Size.Y / baseRes.Y;
         }
 
+        // The area can change before the game state or terrain is ready, which leaves the
+        // walkable map texture empty for the whole area. Try again until it exists.
+        private void RetryMapTextureIfMissing()
+        {
+            if (!this.Settings.DrawWalkableMap || this.walkableMapTexture != IntPtr.Zero)
+            {
+                return;
+            }
+
+            var now = Environment.TickCount64;
+            if (now < this.nextMapTextureRetryTime)
+            {
+                return;
+            }
+
+            this.nextMapTextureRetryTime = now + 2000;
+            this.GenerateMapTexture();
+        }
+
         private void ReloadMapTexture()
         {
             this.RemoveMapTexture();
@@ -3289,6 +3325,131 @@ namespace Radar
             this.observedAreaInstanceAddress = IntPtr.Zero;
             this.observedAreaHash = string.Empty;
         }
+
+        /// <summary>
+        /// Debug window: shows every condition that can stop the Radar from drawing.
+        /// </summary>
+        private void DrawRadarDebugWindow()
+        {
+            ImGui.SetNextWindowSize(new Vector2(460f, 420f), ImGuiCond.FirstUseEver);
+            if (!ImGui.Begin("Radar debug###RadarDebugWindow", ref this.Settings.ShowRadarDebugWindow))
+            {
+                ImGui.End();
+                return;
+            }
+
+            var gameUi = Core.States.InGameStateObject.GameUi;
+            var areaDetails = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails;
+            static void Row(string name, bool value, bool badWhenTrue = false)
+            {
+                var bad = value == badWhenTrue;
+                ImGui.TextColored(bad ? new Vector4(1f, 0.4f, 0.4f, 1f) : new Vector4(0.4f, 1f, 0.4f, 1f), $"{name}: {value}");
+            }
+
+            static void Element(string name, GameHelper.RemoteObjects.UiElement.UiElementBase element)
+            {
+                ImGui.Text($"{name}: addr=0x{element.Address.ToInt64():X} visible={element.IsVisible}");
+            }
+
+            // Walks from the element up to the root. An element is only visible when its own flag AND every
+            // ancestor is visible, so the lowest row where visible turns true is the first ancestor that is
+            // really shown; the row just below it is the one that blocks the element.
+            static void Chain(string name, GameHelper.RemoteObjects.UiElement.UiElementBase element)
+            {
+                ImGui.Text($"{name} ancestors (element first, then its parents):");
+                var current = element;
+                for (var depth = 0; depth < 14; depth++)
+                {
+                    ImGui.Text($"  [{depth}] 0x{current.Address.ToInt64():X} visible={current.IsVisible} children={current.TotalChildrens}");
+                    if (!current.TryGetParent(out var parent))
+                    {
+                        ImGui.Text("  (no cached parent: chain ends here)");
+                        break;
+                    }
+
+                    current = parent;
+                }
+            }
+
+            ImGui.Text($"Controller mode: {Core.GHSettings.EnableControllerMode}");
+            ImGui.Text($"Game state: {Core.States.GameCurrentState}");
+            Row("Game in foreground", Core.Process.Foreground);
+            Row("Hideout/Town (blocks when 'hide in hideout/town' is on)", areaDetails.IsHideout || areaDetails.IsTown, true);
+            ImGui.Separator();
+            ImGui.Text("Maps (need at least one visible):");
+            Element("LargeMap", gameUi.LargeMap);
+            Element("MiniMap", gameUi.MiniMap);
+            Element("WorldMapPanel (large map hidden while visible)", gameUi.WorldMapPanel);
+            ImGui.Separator();
+            Row("IsAnyLargePanelOpen (blocks everything when true)", gameUi.IsAnyLargePanelOpen, true);
+            Element("LeftPanel", gameUi.LeftPanel);
+            Element("RightPanel", gameUi.RightPanel);
+            Element("WorldMapPanel", gameUi.WorldMapPanel);
+            Element("AtlasSkillsPanel", gameUi.AtlasSkillsPanel);
+            Element("TempleConsole", gameUi.TempleConsole);
+            Element("CurrencyExchangePanel", gameUi.CurrencyExchangePanel);
+            Element("GemcuttingPanel", gameUi.GemcuttingPanel);
+            Element("SupportGemcuttingPanel", gameUi.SupportGemcuttingPanel);
+            Element("SekhemasTrialMapPanel", gameUi.SekhemasTrialMapPanel);
+            Row("IsPassiveSkillTreeOpen", gameUi.IsPassiveSkillTreeOpen, true);
+            ImGui.Separator();
+            if (ImGui.CollapsingHeader("Map visibility chains###RadarMapChains"))
+            {
+                Chain("LargeMap", gameUi.LargeMap);
+                ImGui.Separator();
+                Chain("MiniMap", gameUi.MiniMap);
+            }
+
+            ImGui.TextWrapped("Controller mode: the large map and mini map are picked from the HUD container (UI root child 2) by their memory signature. " +
+                "If a map still shows addr=0x0, dump the children of path 2 with that map open.");
+            ImGui.SetNextItemWidth(160f);
+            ImGui.InputText("path from UI root###RadarDumpPath", ref this.dumpPathText, 64);
+            ImGui.SameLine();
+            if (ImGui.Button("Dump children of path###RadarDumpChildren"))
+            {
+                this.rootScanResult = UiRootScanner.DumpChildren(gameUi.Address, this.dumpPathText);
+            }
+
+            if (ImGui.Button("Scan UI root children###RadarScanRoot"))
+            {
+                this.rootScanResult = UiRootScanner.Scan(gameUi.Address);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Scan for map-like elements###RadarScanMaps"))
+            {
+                this.rootScanResult = UiRootScanner.ScanForMaps(gameUi.Address);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Copy result###RadarScanCopy") && !string.IsNullOrEmpty(this.rootScanResult))
+            {
+                ImGui.SetClipboardText(this.rootScanResult);
+            }
+
+            if (ImGui.Button("Record map drift###RadarDriftRecord"))
+            {
+                this.driftRecorder.Start();
+            }
+
+            if (this.driftRecorder.IsRunning)
+            {
+                ImGui.SameLine();
+                ImGui.Text(this.driftRecorder.Status);
+            }
+
+            if (!string.IsNullOrEmpty(this.rootScanResult))
+            {
+                ImGui.BeginChild("RadarScanResult", new Vector2(0f, 220f), ImGuiChildFlags.Borders);
+                ImGui.TextUnformatted(this.rootScanResult);
+                ImGui.EndChild();
+            }
+
+            ImGui.End();
+        }
+
+        private string rootScanResult = string.Empty;
+        private string dumpPathText = "2";
 
         private bool IsLocalCoopActive(Render playerRender, bool hasOtherPlayer)
         {

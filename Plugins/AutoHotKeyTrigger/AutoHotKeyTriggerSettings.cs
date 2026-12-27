@@ -97,5 +97,16 @@ namespace AutoHotKeyTrigger
         ///     signal can be identified, then wired into a proper condition.
         /// </summary>
         public bool ScanUniqueInvulnMarkers;
+
+        /// <summary>
+        ///     PadForge device ("Name (type)") that "Bind gamepad button" listens to. Empty means any device.
+        /// </summary>
+        public string PadBindDevice = string.Empty;
+
+        /// <summary>Pause rules while a panel is open (controller mode).</summary>
+        public bool PauseOnPanels = true;
+
+        /// <summary>Signatures of controller panels taught by the user.</summary>
+        public List<string> LearnedPanels = new();
     }
 }

@@ -127,6 +127,12 @@ namespace Radar
         public bool EnableCoopMode = false;
 
         /// <summary>
+        /// Shows a small window listing the checks that decide whether the Radar draws.
+        /// Used to diagnose why the Radar draws nothing (e.g. in controller mode).
+        /// </summary>
+        public bool ShowRadarDebugWindow = false;
+
+        /// <summary>
         /// Do not draw the Radar plugin stuff when game is in the background.
         /// </summary>
         public bool DrawWhenForeground = true;

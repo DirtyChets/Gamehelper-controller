@@ -33,6 +33,7 @@ namespace AutoHotKeyTrigger
         private readonly Vector2 size = new(624, 380);
         private readonly List<string> keyPressInfo = new();
         private bool keyPressInfoAdded = false;
+        private readonly ControllerPanelDetector panelDetector = new();
         private bool isDebugWindowHovered = false;
         private DateTime lastInvulnScan = DateTime.MinValue;
         private readonly Dictionary<uint, string> lastInvulnReport = new();
@@ -83,6 +84,8 @@ namespace AutoHotKeyTrigger
                                     "so the damageable<->invulnerable transition is easy to spot. Output goes to the AHK Debug Window " +
                                     "(enable Debug Mode to see it live) and is appended to unique_invuln_markers.txt in the plugin folder."));
                 ImGuiHelper.IEnumerableComboBox(this.PluginText.Label("settings.profile", "Profile", "AhkProfile"), this.Settings.Profiles.Keys, ref this.Settings.CurrentProfile);
+                this.DrawPadDevicePicker();
+                this.DrawPanelPauseSettings();
                 if (ImGui.Button(this.PluginText.Label("button.default_profile", "Add/Reset and Activate League Start Default Profile", "AhkDefaultProfile")))
                 {
                     this.CreateDefaultProfile();
@@ -158,6 +161,7 @@ namespace AutoHotKeyTrigger
         public override void DrawUI()
         {
             AhkText.Current = this.PluginText;
+            KeyHistory.Poll();
             if (this.Settings.ScanUniqueInvulnMarkers)
             {
                 this.ScanUniqueInvulnMarkers();
@@ -201,12 +205,20 @@ namespace AutoHotKeyTrigger
                 ImGui.End();
             }
 
+            PadForgeClient.BindDeviceName = this.Settings.PadBindDevice;
             this.AutoQuitWarningUi();
-            if (!this.ShouldExecutePlugin())
-            {
-                return;
-            }
 
+            // the detector also has to run while you learn panels in town or hideout.
+            var panelOpen = Core.GHSettings.EnableControllerMode &&
+                            Core.States.GameCurrentState == GameStateTypes.InGameState &&
+                            Core.Process.Foreground &&
+                            this.panelDetector.Update(this.Settings.LearnedPanels);
+            var running = this.ShouldExecutePlugin() && this.RunRules(panelOpen);
+            this.SyncActivationButtons(running);
+        }
+
+        private bool RunRules(bool learnedPanelOpen)
+        {
             DynamicCondition.UpdateState();
             if (this.ShouldExecuteAutoQuit ||
                 (this.Settings.EnableAutoQuitKey &&
@@ -232,35 +244,108 @@ namespace AutoHotKeyTrigger
                 }
             }
 
-            if (Core.GHSettings.EnableControllerMode)
+            if (Core.GHSettings.EnableControllerMode && !PadForgeClient.EnsureStartedAndConnected())
             {
                 // this is actually disabled in <see cref="MiscHelper.KeyUp"/> function.
                 // follow is done just to provide debug msg to end users.
-                this.debugMessage = "Controller mode enabled. this plugin doesn't support controllers";
-                return;
+                this.debugMessage = $"Controller mode: PadForge is not connected. {PadForgeClient.Status}";
+                return false;
             }
 
             if (string.IsNullOrEmpty(this.Settings.CurrentProfile))
             {
                 this.debugMessage = "No Profile Selected.";
-                return;
+                return false;
             }
 
             if (!this.Settings.Profiles.ContainsKey(this.Settings.CurrentProfile))
             {
                 this.debugMessage = $"{this.Settings.CurrentProfile} not found.";
-                return;
+                return false;
             }
 
             if (Core.States.InGameStateObject.GameUi.ChatParent.IsChatActive)
             {
                 this.debugMessage = "Chat window is active, so can not drink flasks or trigger skills.";
-                return;
+                return false;
+            }
+
+            if (Core.GHSettings.EnableControllerMode && this.Settings.PauseOnPanels &&
+                (learnedPanelOpen || this.panelDetector.IsLearning || Core.States.InGameStateObject.GameUi.IsAnyLargePanelOpen))
+            {
+                this.debugMessage = "A panel is open, rules are paused.";
+                return false;
             }
 
             foreach (var rule in this.Settings.Profiles[this.Settings.CurrentProfile].Rules)
             {
                 rule.Execute(this.DebugLog);
+            }
+
+            return true;
+        }
+
+        private void SyncActivationButtons(bool rulesRunning)
+        {
+            if (!Core.GHSettings.EnableControllerMode)
+            {
+                return;
+            }
+
+            var wanted = new List<(PadBinding Binding, bool Hide)>();
+            if (this.Settings.Profiles.TryGetValue(this.Settings.CurrentProfile ?? string.Empty, out var profile))
+            {
+                foreach (var rule in profile.Rules)
+                {
+                    if (rule.Enabled && rule.OnlyWhileHeld && rule.ActivationPad != null)
+                    {
+                        // hidden only while rules run, so the button works normally in town, menus and panels.
+                        wanted.Add((rule.ActivationPad, rulesRunning && rule.HideActivationFromGame));
+                    }
+                }
+            }
+
+            PadForgeClient.SyncTriggers(wanted);
+        }
+
+        private void DrawPanelPauseSettings()
+        {
+            ImGui.Checkbox("Pause rules while a panel is open (controller mode)###AhkPauseOnPanels", ref this.Settings.PauseOnPanels);
+            var learning = this.panelDetector.IsLearning;
+            if (ImGui.Checkbox("Learn controller panels###AhkLearnPanels", ref learning))
+            {
+                if (learning)
+                {
+                    this.panelDetector.StartLearning(Path.Join(this.DllDirectory, "config", "controller_panels.txt"));
+                }
+                else
+                {
+                    this.panelDetector.StopLearning();
+                }
+            }
+
+            ImGuiHelper.ToolTip("Do this once, standing somewhere safe. Close every panel, tick this, wait for the countdown, " +
+                "then open and close inventory, stash, item use, rune choice and so on with the gamepad. Untick when done.");
+            if (this.panelDetector.IsLearning)
+            {
+                ImGui.TextColored(this.impTextColor, this.panelDetector.LearningStatus);
+            }
+
+            if (ImGui.TreeNode($"Learned panels: {this.Settings.LearnedPanels.Count}###AhkLearnedPanels"))
+            {
+                for (var i = 0; i < this.Settings.LearnedPanels.Count; i++)
+                {
+                    if (ImGui.SmallButton($"Remove###AhkPanel{i}"))
+                    {
+                        this.Settings.LearnedPanels.RemoveAt(i);
+                        break;
+                    }
+
+                    ImGui.SameLine();
+                    ImGui.Text(this.Settings.LearnedPanels[i].Split('|')[0]);
+                }
+
+                ImGui.TreePop();
             }
         }
 
@@ -373,6 +458,39 @@ namespace AutoHotKeyTrigger
             }
         }
 
+        private void DrawPadDevicePicker()
+        {
+            PadForgeClient.BindDeviceName = this.Settings.PadBindDevice;
+            if (Core.GHSettings.EnableControllerMode)
+            {
+                PadForgeClient.EnsureStarted();
+            }
+
+            const string any = "(any device - not recommended)";
+            var current = string.IsNullOrEmpty(this.Settings.PadBindDevice) ? any : this.Settings.PadBindDevice;
+            if (ImGui.BeginCombo("Gamepad to bind from (PadForge)###AhkPadBindDevice", current))
+            {
+                if (ImGui.Selectable(any, string.IsNullOrEmpty(this.Settings.PadBindDevice)))
+                {
+                    this.Settings.PadBindDevice = string.Empty;
+                }
+
+                foreach (var label in PadForgeClient.BindableDevices())
+                {
+                    if (ImGui.Selectable(label, label == this.Settings.PadBindDevice))
+                    {
+                        this.Settings.PadBindDevice = label;
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+
+            ImGuiHelper.ToolTip("Only this PadForge device is listened to when you click 'Bind gamepad button' on a rule. " +
+                "Pick your real gamepad so gyro/motion or other devices can't be bound by accident. " +
+                "The list fills in once PadForge is connected (controller mode on, or after one click on Bind).");
+        }
+
         private void DebugLog(string logText)
         {
             if (this.Settings.DebugMode)
@@ -387,6 +505,7 @@ namespace AutoHotKeyTrigger
         public override void OnDisable()
         {
             this.onAreaChange?.Cancel();
+            PadForgeClient.Stop();
             this.onAreaChange = null;
         }
 

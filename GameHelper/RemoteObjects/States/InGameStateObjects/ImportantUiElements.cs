@@ -514,7 +514,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             var data1 = reader.ReadMemory<ImportantUiElementsOffsets>(Core.GHSettings.IsTaiwanClient ? this.Address - 0x08 : this.Address);
             if (Core.GHSettings.EnableControllerMode)
             {
-                this.UpdateMapAddresses(ResolveChildAddress(this.Address, [6]));
+                this.UpdateControllerModeMapAddresses();
                 this.UpdateWorldMapPanelAddresses(ResolveChildAddress(this.Address, [23]), ResolveChildAddress(this.Address, [26]));
                 if (this.IsCoopMode())
                 {
@@ -554,6 +554,124 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         {
             this.LargeMap.Address = ResolveChildAddress(mapParent, [0]);
             this.MiniMap.Address = ResolveChildAddress(mapParent, [1]);
+        }
+
+        // Controller mode: the large map and mini map are children of the always-visible HUD container
+        // (UI root -> child 2), next to other widgets whose positions can change. They are picked by their
+        // memory signature instead of a fixed index: both have a zoom value (the other widgets read 0),
+        // and only the large map has a default shift of (0, -20).
+        // The HUD container's index among the UI root's children changes (it was child 2, after changing
+        // instances it was child 0), so it is found by looking for the container that holds the large map.
+        // The container is remembered while it still holds the maps; when it stops, the root's children are
+        // searched again (every 10 frames while nothing is found).
+        private IntPtr controllerHudAddress = IntPtr.Zero;
+        private int controllerHudScanCounter;
+        private int controllerHudIndex = -1;
+
+        private void UpdateControllerModeMapAddresses()
+        {
+            if (this.controllerHudAddress != IntPtr.Zero &&
+                this.IsRootChildAt(this.controllerHudIndex, this.controllerHudAddress) &&
+                this.TryFindControllerModeMaps(this.controllerHudAddress, out var cachedLarge, out var cachedMini))
+            {
+                this.LargeMap.Address = cachedLarge;
+                this.MiniMap.Address = cachedMini;
+                return;
+            }
+
+            this.controllerHudAddress = IntPtr.Zero;
+            this.LargeMap.Address = IntPtr.Zero;
+            this.MiniMap.Address = IntPtr.Zero;
+            if (this.controllerHudScanCounter++ % 10 != 0)
+            {
+                return;
+            }
+
+            var reader = Core.Process.Handle;
+            var rootData = reader.ReadMemory<UiElementBaseOffset>(this.Address);
+            var rootCount = (int)rootData.ChildrensPtr.TotalElements(IntPtr.Size);
+            if (rootData.ChildrensPtr.First == IntPtr.Zero || rootCount is <= 0 or > 256)
+            {
+                return;
+            }
+
+            for (var i = 0; i < rootCount; i++)
+            {
+                var candidate = ValidUiElementOrZero(reader.ReadMemory<IntPtr>(rootData.ChildrensPtr.First + (i * IntPtr.Size)));
+                if (candidate != IntPtr.Zero && this.TryFindControllerModeMaps(candidate, out var large, out var mini))
+                {
+                    this.controllerHudAddress = candidate;
+                    this.controllerHudIndex = i;
+                    this.LargeMap.Address = large;
+                    this.MiniMap.Address = mini;
+                    return;
+                }
+            }
+        }
+
+        // A remembered container can outlive an instance change (stale memory that still looks valid), so it
+        // is only trusted while it still sits at the same index among the UI root's children.
+        private bool IsRootChildAt(int index, IntPtr expected)
+        {
+            var reader = Core.Process.Handle;
+            if (index < 0 || !reader.TryReadMemory<UiElementBaseOffset>(this.Address, out var rootData))
+            {
+                return false;
+            }
+
+            var count = (int)rootData.ChildrensPtr.TotalElements(IntPtr.Size);
+            return rootData.ChildrensPtr.First != IntPtr.Zero &&
+                   index < count &&
+                   reader.ReadMemory<IntPtr>(rootData.ChildrensPtr.First + (index * IntPtr.Size)) == expected;
+        }
+
+        // True when the container holds the large map (zoom set, default shift (0, -20)). The mini map is
+        // the first other child with a zoom value, or zero if there is none.
+        private bool TryFindControllerModeMaps(IntPtr container, out IntPtr largeMap, out IntPtr miniMap)
+        {
+            largeMap = IntPtr.Zero;
+            miniMap = IntPtr.Zero;
+            var reader = Core.Process.Handle;
+            if (!reader.TryReadMemory<UiElementBaseOffset>(container, out var containerData) ||
+                containerData.Self != container)
+            {
+                return false;
+            }
+
+            var childCount = (int)containerData.ChildrensPtr.TotalElements(IntPtr.Size);
+            if (containerData.ChildrensPtr.First == IntPtr.Zero || childCount is <= 0 or > 32)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < childCount; i++)
+            {
+                var child = ValidUiElementOrZero(reader.ReadMemory<IntPtr>(containerData.ChildrensPtr.First + (i * IntPtr.Size)));
+                if (child == IntPtr.Zero || !reader.TryReadMemory<MapUiElementOffset>(child, out var map))
+                {
+                    continue;
+                }
+
+                if (!float.IsFinite(map.Zoom) || map.Zoom < 0.1f || map.Zoom > 4f)
+                {
+                    continue;
+                }
+
+                var isLargeMap = Math.Abs(map.DefaultShift.X) < 1f && Math.Abs(map.DefaultShift.Y + 20f) < 1f;
+                if (isLargeMap)
+                {
+                    if (largeMap == IntPtr.Zero)
+                    {
+                        largeMap = child;
+                    }
+                }
+                else if (miniMap == IntPtr.Zero)
+                {
+                    miniMap = child;
+                }
+            }
+
+            return largeMap != IntPtr.Zero;
         }
 
         private void UpdateWorldMapPanelAddresses(IntPtr worldMapParent, IntPtr atlasSkillsParent)
