@@ -524,7 +524,8 @@ namespace AutoHotKeyTrigger
                     content,
                     new JsonSerializerSettings
                     {
-                        TypeNameHandling = TypeNameHandling.Auto
+                        TypeNameHandling = TypeNameHandling.Auto,
+                        SerializationBinder = new AhkSerializationBinder()
                     }) ?? new AutoHotKeyTriggerSettings();
             }
             else
